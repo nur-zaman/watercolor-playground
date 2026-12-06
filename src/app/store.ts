@@ -19,12 +19,13 @@ import { Navigation } from './navigation';
 import { persisted, storedString } from './persisted';
 import { ENGINE_TOOLS, PANEL_TOOLS } from './registry';
 import { bumpView } from './resize';
+import { CollabStore } from '../collab/CollabStore';
 import { showToast } from './toast';
 import type { PanelTool, PanelToolDef } from './tools';
 
 /** An engine tool or the id of a panel tool from the registry. */
 export type UiTool = Tool | string;
-export type PopoverId = 'settings' | 'reference' | 'save' | 'paper' | 'history';
+export type PopoverId = 'settings' | 'reference' | 'save' | 'paper' | 'history' | 'together';
 
 const BRUSH_KEY = 'watercolor.brush';
 const PAPER_KEY = 'watercolor.paper';
@@ -100,6 +101,8 @@ export class AppStore {
   readonly reference: ReferenceStore;
   readonly exporter: ExportStore;
   readonly project: ProjectStore;
+  /** Painting together: the room, who is in it, and what travels between devices. */
+  readonly collab: CollabStore;
   /** The active panel tool, if the current tool is one. */
   readonly activePanelTool = computed(() => this.panelTools.get(this.tool.value)?.tool ?? null);
 
@@ -115,6 +118,7 @@ export class AppStore {
       onHistoryChange: (list, index) => { this.history.value = { list, index }; },
       onDocumentChange: d => this.syncDocument(d),
       onStrokeTool: t => { this.strokeTool.value = t; },
+      onStrokeFrame: (id, h, f) => this.collab.strokeFrame(id, h, f),
       onViewChange: (z, d) => {
         this.zoom.value = z;
         const cur = this.docSize.peek();
@@ -128,6 +132,7 @@ export class AppStore {
     this.reference = new ReferenceStore(this.engine);
     this.exporter = new ExportStore(this.engine, () => this.paper.peek().name);
     this.project = new ProjectStore(this);
+    this.collab = new CollabStore(this, canvas);
 
     // mirror state into the engine (paper and reference changes are recorded as undo steps by the actions below)
     effect(() => this.engine.setParams(this.params.value));
@@ -136,7 +141,7 @@ export class AppStore {
     effect(() => { this.engine.setPaper(this.paper.value); storedString.set(PAPER_KEY, this.paper.value.id); });
     effect(() => { this.engine.paperTexture = this.paperLook.value.texture; });
     effect(() => { const t = this.tool.value; if (isEngineTool(t)) this.engine.setTool(t); });
-    effect(() => { this.engine.interactive = isEngineTool(this.tool.value) && !this.reference.adjusting.value; });
+    effect(() => { this.engine.interactive = isEngineTool(this.tool.value) && !this.reference.adjusting.value && !this.collab.spectating.value; });
     effect(() => storedString.set(BRUSH_KEY, this.brush.value.id));
 
     void loadCustomBrushes().then(list => {
@@ -181,6 +186,7 @@ export class AppStore {
   /** Swap the paper under the painting; the paint stays. One undo step. */
   choosePaper(p: PaperPreset) {
     if (p.id === this.paper.peek().id) return;
+    if (this.engine.shared) { showToast('Shared rooms use Cold Press'); return; }
     const before = this.engine.documentState;
     this.paper.value = p;   // the effect pushes it into the engine
     this.engine.recordChange('paper', `Paper: ${p.name}`, before);
@@ -261,10 +267,11 @@ export class AppStore {
   redo() { this.engine.redo(); }
   /** Go to the state after `index` steps (0 = before the first). */
   jumpTo(index: number) { this.engine.jumpTo(index); }
-  dry() { this.engine.fix(); }
+  dry() { this.engine.fix(); this.collab.dry(); }
 
   /** Replace the painting with a saved project. */
   async openProject(data: ProjectData): Promise<void> {
+    if (this.engine.shared) throw new Error('Leave the shared room to open a project');
     for (const p of this.panelTools.values()) p.tool.stop();
     this.reference.stopAdjust();
     const h = data.header;
@@ -350,6 +357,7 @@ export class AppStore {
   /** First press arms the button ("Sure?"), a second press within 2.5 s clears. */
   clear() {
     clearTimeout(this.confirmTimer);
+    if (this.engine.shared) { showToast('No clearing in a shared room'); return; }
     if (!this.confirmClear.peek()) {
       this.confirmClear.value = true;
       this.confirmTimer = window.setTimeout(() => { this.confirmClear.value = false; }, 2500);
@@ -365,6 +373,7 @@ export class AppStore {
    * paper around it, a smaller one crops it. The change is one undo step.
    */
   setPaperSize(choice: PaperSizeChoice) {
+    if (this.engine.shared) { showToast('Shared rooms use a 1600 × 1200 sheet'); return; }
     const [w, h] = choice.preset === 'screen' ? this.engine.screenSize : clampDocSize(choice.w, choice.h, this.engine.maxSide);
     for (const p of this.panelTools.values()) p.tool.stop();
     this.engine.resizeDocument(w, h);
@@ -402,5 +411,5 @@ export class AppStore {
     this.reference.syncRect();
   }
 
-  destroy() { void this.setHandMode(false); this.navigation.destroy(); this.engine.destroy(); }
+  destroy() { this.collab.destroy(); void this.setHandMode(false); this.navigation.destroy(); this.engine.destroy(); }
 }

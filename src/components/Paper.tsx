@@ -38,7 +38,7 @@ export function Paper({ app, onReady, onError }: { app: AppStore | null; onReady
       onPointerCancel={e => gesture()?.cancel?.(e)}
       onPointerLeave={() => gesture()?.leave?.()} />
     <div ref={cursor} class="cursor" />
-    <div class={`hint${app?.hintGone.value ? ' gone' : ''}`}>Pick a brush and a pigment, then paint.<br />Water moves paint only where the paper is wet.</div>
+    <div class={`hint${app?.hintGone.value || app?.collab.active.value ? ' gone' : ''}`}>Pick a brush and a pigment, then paint.<br />Water moves paint only where the paper is wet.</div>
   </>;
 }
 

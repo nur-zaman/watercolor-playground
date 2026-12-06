@@ -32,6 +32,8 @@ export interface EngineCallbacks {
   onStrokeTool?(tool: Tool | null): void;
   /** The view was zoomed or panned (`zoom` 1 = one document texel per CSS pixel). */
   onViewChange?(zoom: number, docSize: [number, number]): void;
+  /** Shared painting: one frame of a stroke painted here, to replay on the other devices. */
+  onStrokeFrame?(id: number, header: StrokeHeader, frame: StrokeFrame): void;
 }
 
 export type ExportFormat = 'png' | 'jpeg' | 'webp';
@@ -72,10 +74,51 @@ const MAX_REF_SIDE = 4096;
 
 interface Sample { x: number; y: number; p: number; t: number; tx: number; ty: number }
 
-interface Stroke {
+/**
+ * How a stroke started, enough for another device to replay it: what it paints with,
+ * the seed of its jitter and the direction its first dab faces.
+ */
+export interface StrokeHeader {
+  tool: Tool; brushId: string; pigment: number[]; params: Params;
+  seed: number; scale: number; pointerType: string; script: boolean; dx: number; dy: number; angle: number;
+}
+
+/**
+ * One engine frame of a stroke: its frame time and the samples that arrived in it, flattened
+ * as x, y, pressure, t (ms since the stroke began), tiltX, tiltY. Frames with no samples
+ * are dwells (the brush resting in place) and matter just as much.
+ */
+export interface StrokeFrame { dt: number; q: number[]; end?: boolean }
+
+/** A pseudo-random generator (mulberry32), so a replayed stroke jitters exactly like the original. */
+export function seededRandom(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** A stroke arriving from another painter, buffered so network jitter doesn't stutter it. */
+interface RemoteStroke { stroke: Stroke; frames: StrokeFrame[]; since: number; playing: boolean; t0: number }
+const PLAYOUT_DELAY = 70;      // ms of a remote stroke buffered before it starts to play
+const PLAYOUT_BACKLOG = 3;     // frames a remote stroke may fall behind before it plays faster
+
+/** What a stroke paints with, fixed when it begins (a remote painter's brush is not ours). */
+interface Style { brush: Brush; pigment: Pigment; params: Params; scale: number; rng: () => number }
+
+interface Stroke extends Style {
   pointerId: number;
   pointerType: string;
   tool: Tool;
+  queue: Sample[];
+  remote: boolean;
+  header: StrokeHeader;
+  id: number;
+  t0: number;                 // when the stroke began (ms); remote samples count from here
   started: boolean;
   ending: boolean;
   x: number; y: number;       // where the drawn stroke currently ends (uv)
@@ -154,9 +197,14 @@ export class WatercolorEngine {
   fingerIsWater = true;
   /** When false, pointers on the paper are ignored (another tool, e.g. text, is driving it). */
   interactive = true;
-  /** Footprint scale of the scripted stroke in progress (see scriptBegin). */
-  private scriptScale = 1;
   private nav = false;
+  /**
+   * Shared painting: there is no undo (its tiles would also take back the other painter's
+   * paint), and every local stroke is reported frame by frame through onStrokeFrame.
+   */
+  private sharedMode = false;
+  private strokeIds = 0;
+  private changed: Rect | null = null;         // shared painting: where the sheet changed since takeChanged
 
   private tipTextures = new Map<string, WebGLTexture>();
   private paperPreset: PaperPreset = DEFAULT_PAPER;
@@ -216,8 +264,9 @@ export class WatercolorEngine {
 
   // input
   private stroke: Stroke | null = null;
-  private fill: { tex: WebGLTexture; bbox: Rect } | null = null;   // a paint-bucket wash in progress
-  private queue: Sample[] = [];
+  private remotes = new Map<string, RemoteStroke>();
+  /** Paint-bucket washes in progress: 'local' is ours, others replay another painter's. */
+  private fills = new Map<string, { tex: WebGLTexture; bbox: Rect }>();
   private pencilSeen = false;
   private hover = { x: 0, y: 0, inside: false, type: 'mouse' };
   private force = { value: 0, t: -Infinity };
@@ -381,9 +430,7 @@ export class WatercolorEngine {
     [w, h] = clampDocSize(w, h, this.maxSide);
     const ow = this.dw, oh = this.dh;
     if (w === ow && h === oh) return;
-    this.stroke = null;
-    this.dropFill();
-    this.queue = [];
+    this.dropStrokes();
     const { g } = this;
     const ox = Math.round((w - ow) / 2), oy = Math.round((h - oh) / 2);
     const meta: StepMeta = { ...this.currentMeta(), whole: this.captureWhole(), paperOrigin: [...this.paperOrigin] };
@@ -427,8 +474,7 @@ export class WatercolorEngine {
   /* ------------------------------------------------- whole-document state */
 
   /** The paint layers, cropped to where anything was ever painted. */
-  private captureWhole(): WholeDoc {
-    const r = this.everPainted;
+  private captureWhole(r: Rect | null = this.everPainted): WholeDoc {
     const { g, dw, dh } = this;
     const read = (fb: WebGLFramebuffer, ch: 1 | 4) => (r ? g.readHalf(fb, dw, dh, ch, r) : new Uint16Array(0));
     return {
@@ -442,7 +488,7 @@ export class WatercolorEngine {
   }
 
   /** Put `whole`'s layers into the (blank) current targets; both halves of the ping-pong pairs. */
-  private uploadWhole(whole: WholeDoc) {
+  private uploadWhole(whole: WholeDoc, part = false) {
     const r = whole.rect;
     if (!r) return;
     const { gl, g } = this;
@@ -452,7 +498,7 @@ export class WatercolorEngine {
     up(this.fixed.tex[0], gl.RGBA, whole.layers.fixedA);
     up(this.fixed.tex[1], gl.RGBA, whole.layers.fixedB);
     for (const t of [this.wet.read, this.wet.write]) up(t.tex[0], gl.RED, whole.layers.wet);
-    this.everPainted = { ...r };
+    this.everPainted = part ? union(this.everPainted, r) : { ...r };
   }
 
   /** Replace the sheet with `whole` (another size, usually), keeping the history atlases. */
@@ -501,6 +547,7 @@ export class WatercolorEngine {
    */
   recordChange(kind: StepKind, label: string, before: DocState) {
     this.dropFill();
+    if (this.sharedMode) return;
     this.history.begin({ kind, label }, { ...this.currentMeta(), doc: before } satisfies StepMeta);
     this.notifyHistory();
   }
@@ -517,14 +564,15 @@ export class WatercolorEngine {
     };
   }
 
-  /** Replace the painting with a saved one. History starts afresh. */
-  restore(s: DocumentSnapshot) {
+  /**
+   * Replace the painting with a saved one. History starts afresh. `shared` (a painting
+   * arriving from the other painter) keeps this device's view and reference image.
+   */
+  restore(s: DocumentSnapshot, shared = false) {
     const [w, h] = clampDocSize(s.whole.w, s.whole.h, this.maxSide);
     if (w !== s.whole.w || h !== s.whole.h) throw new Error(`This sheet (${s.whole.w} × ${s.whole.h}) is too large for this GPU.`);
-    this.stroke = null;
-    this.dropFill();
-    this.queue = [];
-    if (this.ref) { this.gl.deleteTexture(this.ref.tex); this.ref = null; }
+    this.dropStrokes();
+    if (this.ref && !shared) { this.gl.deleteTexture(this.ref.tex); this.ref = null; }
     this.g.disposeTargets();
     this.dw = w; this.dh = h;
     this.allocateTargets();
@@ -546,14 +594,15 @@ export class WatercolorEngine {
     this.painted = s.wet.painted ? { ...s.wet.painted } : null;
     if (this.active) this.minAwakeUntil = now + 250;
 
-    this.uploadReference(s.reference.image);
-    this.refRect = { ...s.reference.rect };
-    this.refOpacity = clamp(s.reference.opacity, 0, 1);
-    this.refVisible = s.reference.visible;
-
-    this.zoomLevel = clamp(s.view.zoom, MIN_ZOOM, MAX_ZOOM);
-    this.pan = [...s.view.pan];
-    this.fitMode = s.view.fitted;
+    if (!shared) {
+      this.uploadReference(s.reference.image);
+      this.refRect = { ...s.reference.rect };
+      this.refOpacity = clamp(s.reference.opacity, 0, 1);
+      this.refVisible = s.reference.visible;
+      this.zoomLevel = clamp(s.view.zoom, MIN_ZOOM, MAX_ZOOM);
+      this.pan = [...s.view.pan];
+      this.fitMode = s.view.fitted;
+    }
     if (this.fitMode) this.fitZoom(); else this.updateView();
     this.notifyHistory();
     this.callbacks.onDocumentChange?.(this.docState());
@@ -629,7 +678,7 @@ export class WatercolorEngine {
   /* ------------------------------------------------- paint-bucket fills (fill) */
 
   /** Is a bucket fill in progress? */
-  get filling() { return this.fill !== null; }
+  get filling() { return this.fills.has('local'); }
 
   /** How far (px) past the farthest field distance a fill must run so its roughened front covers everything. */
   get fillMargin() { return FILL_WIDTH + FILL_JITTER + 1; }
@@ -647,12 +696,14 @@ export class WatercolorEngine {
    * rect around it. Opens one undo step for the whole wash. False while a stroke is
    * still on the paper.
    */
-  fillBegin(field: Float32Array, bbox: Rect, label = 'Fill'): boolean {
-    if (this.stroke) return false;
+  fillBegin(field: Float32Array, bbox: Rect, label = 'Fill', id = 'local'): boolean {
     if (field.length !== this.dw * this.dh * 2) throw new Error('fill field does not match the document');
-    this.beginStep('fill', label);   // also drops any previous fill
+    if (id === 'local') {
+      if (this.stroke) return false;
+      this.beginStep('fill', label);   // also drops any previous fill
+    } else this.dropFill(id);
     const tex = this.g.texture(this.dw, this.dh, FLOAT_RG, field, this.gl.NEAREST);
-    this.fill = { tex, bbox: { ...bbox } };
+    this.fills.set(id, { tex, bbox: { ...bbox } });
     return true;
   }
 
@@ -661,11 +712,12 @@ export class WatercolorEngine {
    * and water, feathered over `soft` px at the area's edge. False once the fill is
    * gone (undo, clear, another action), in which case the caller should stop.
    */
-  fillStep(from: number, to: number, o: { strength: number; water: number; soft: number; paint: boolean }): boolean {
-    const f = this.fill;
+  fillStep(from: number, to: number, o: { strength: number; water: number; soft: number; paint: boolean },
+    id = 'local', style?: { pigment: Pigment; load: number }): boolean {
+    const f = this.fills.get(id);
     if (!f) return false;
     const { gl, g } = this;
-    const P = this.params;
+    const load = style?.load ?? this.params.load, pigment = style?.pigment ?? this.pigment;
     this.touch(f.bbox);
     const p = this.programs.fill;
     p.bind();
@@ -678,15 +730,15 @@ export class WatercolorEngine {
     gl.enable(gl.BLEND);
     if (o.paint) {
       // a steady stroke's density (brush case of stamp(), full reservoir, medium pressure)
-      const conc = 0.15 * Math.exp(P.load * 2.8) * 0.84;
+      const conc = 0.15 * Math.exp(load * 2.8) * 0.84;
       const amount = conc * o.strength;
-      const c = this.pigment.coeffs;
+      const c = pigment.coeffs;
       gl.uniform1i(p.u.uCumulative, 0);
       gl.uniform1f(p.u.uFrom, from);
       gl.uniform1f(p.u.uTo, to);
       gl.uniform1f(p.u.uGrain, 0.12);
       gl.uniform4f(p.u.uColor0, c[0] * amount, c[1] * amount, c[2] * amount, c[3] * amount);
-      gl.uniform4f(p.u.uColor1, c[4] * amount, c[5] * amount, c[6] * amount, this.pigment.white * amount * 1.6);
+      gl.uniform4f(p.u.uColor1, c[4] * amount, c[5] * amount, c[6] * amount, pigment.white * amount * 1.6);
       gl.blendEquation(gl.FUNC_ADD);
       gl.blendFunc(gl.ONE, gl.ONE);
       g.draw(this.ink.read, f.bbox);
@@ -709,12 +761,20 @@ export class WatercolorEngine {
   }
 
   /** Finish (or stop) the current fill; what has been laid down stays. */
-  fillEnd() { this.dropFill(); }
+  fillEnd(id = 'local') { this.dropFill(id); }
 
-  private dropFill() {
-    if (!this.fill) return;
-    this.gl.deleteTexture(this.fill.tex);
-    this.fill = null;
+  private dropFill(id = 'local') {
+    const f = this.fills.get(id);
+    if (!f) return;
+    this.gl.deleteTexture(f.tex);
+    this.fills.delete(id);
+  }
+
+  /** Stop every stroke and fill, ours and the other painters' (the sheet is about to change). */
+  private dropStrokes() {
+    this.stroke = null;
+    this.remotes.clear();
+    for (const id of [...this.fills.keys()]) this.dropFill(id);
   }
 
   /* -------------------------------------------------- scripted strokes (text) */
@@ -733,21 +793,36 @@ export class WatercolorEngine {
   scriptBegin(tool: Tool, x: number, y: number, pressure: number, step: string | false = 'Stroke', maxRadius?: number): boolean {
     if (this.stroke) return false;
     if (step !== false) this.beginStep('script', step);
-    this.scriptScale = maxRadius ? Math.min(1, maxRadius / this.radius(tool, 1, 0)) : 1;
-    this.stroke = {
-      pointerId: SCRIPT_POINTER, pointerType: 'pen', tool, started: false, ending: false,
-      x: 0, y: 0, cx: 0, cy: 0, pr: 0, t: performance.now(), speed: 0, simPressure: 0.45, carry: 0, travelled: 0, moved: false,
-      dx: this.lastDir[0], dy: this.lastDir[1], angle: this.lastAngle, azimuth: null,
-    };
-    this.queue.push({ x, y, p: clamp(pressure, 0.02, 1), t: performance.now(), tx: 0, ty: 0 });
+    const now = performance.now();
+    this.stroke = this.localStroke(SCRIPT_POINTER, 'pen', tool, now);
+    if (maxRadius) this.stroke.scale = Math.min(1, maxRadius / this.radius(tool, 1, 0, this.stroke));
+    this.stroke.header.scale = this.stroke.scale;
+    this.stroke.queue.push({ x, y, p: clamp(pressure, 0.02, 1), t: now, tx: 0, ty: 0 });
     this.schedule();
     return true;
+  }
+
+  /** A stroke started on this device, painting with the current brush, pigment and settings. */
+  private localStroke(pointerId: number, pointerType: string, tool: Tool, t: number): Stroke {
+    const seed = (Math.random() * 2 ** 32) >>> 0;
+    const params = { ...this.params };
+    const header: StrokeHeader = {
+      tool, brushId: this.brush.id, pigment: [...this.pigment.coeffs, this.pigment.white], params, seed, scale: 1, pointerType,
+      script: pointerId === SCRIPT_POINTER, dx: this.lastDir[0], dy: this.lastDir[1], angle: this.lastAngle,
+    };
+    return {
+      brush: this.brush, pigment: this.pigment, params, scale: 1, rng: seededRandom(seed),
+      pointerId, pointerType, tool, queue: [], remote: false, header,
+      id: ++this.strokeIds, started: false, ending: false, t0: t,
+      x: 0, y: 0, cx: 0, cy: 0, pr: 0, t, speed: 0, simPressure: 0.45, carry: 0, travelled: 0, moved: false,
+      dx: header.dx, dy: header.dy, angle: header.angle, azimuth: null,
+    };
   }
 
   /** Feed the scripted stroke a sample; `t` is a performance.now() timestamp. False once the stroke is gone (undo, clear). */
   scriptMove(x: number, y: number, pressure: number, t: number): boolean {
     if (!this.scripting) return false;
-    this.queue.push({ x, y, p: clamp(pressure, 0.02, 1), t, tx: 0, ty: 0 });
+    this.stroke!.queue.push({ x, y, p: clamp(pressure, 0.02, 1), t, tx: 0, ty: 0 });
     this.schedule();
     return true;
   }
@@ -983,7 +1058,7 @@ export class WatercolorEngine {
     if (!this.painted || this.fixTimer > 0) return;
     this.beginStep('dry', 'Dry');
     // the fixed layer only ever changes here, so it is only snapshotted here
-    this.history.protect(1, this.painted, this.fixed.views);
+    if (!this.sharedMode) this.history.protect(1, this.painted, this.fixed.views);
     this.fixTimer = FIX_DURATION;
     // mobile pigment only exists where strokes have been, so only that needs settling
     this.touch(this.painted);
@@ -992,9 +1067,9 @@ export class WatercolorEngine {
 
   /** Wipe the paint as one undo step. The sheet (and its grain) stays. */
   clear() {
+    if (this.sharedMode) return;   // never wipe a sheet someone else is painting on
     this.stroke = null;
-    this.queue = [];
-    if (!this.everPainted && !this.fill) return;   // already blank
+    if (!this.everPainted && !this.fills.size) return;   // already blank
     this.beginStep('clear', 'Clear');
     if (this.everPainted) {
       this.history.protect(0, this.everPainted, this.snapshotLayers());
@@ -1010,18 +1085,19 @@ export class WatercolorEngine {
   abortStroke() {
     const s = this.stroke;
     if (!s) return;
+    if (this.sharedMode) { s.ending = true; return; }   // already sent: it can only end
     this.stroke = null;
-    this.queue = [];
     if (s.pointerId !== SCRIPT_POINTER) this.callbacks.onStrokeTool?.(null);
     if (this.history.canUndo) { this.travel('undo'); this.history.discardRedo(); this.notifyHistory(); }
   }
 
-  undo() { if (this.history.canUndo) this.travel('undo'); }
+  undo() { if (this.history.canUndo && !this.sharedMode) this.travel('undo'); }
 
-  redo() { if (this.history.canRedo) this.travel('redo'); }
+  redo() { if (this.history.canRedo && !this.sharedMode) this.travel('redo'); }
 
   /** Undo or redo until `index` steps are applied. */
   jumpTo(index: number) {
+    if (this.sharedMode) return;
     const { index: now, list } = this.history.entries();
     index = clamp(Math.round(index), 0, list.length);
     for (let i = now; i > index && this.history.canUndo; i--) this.travel('undo', false);
@@ -1030,13 +1106,100 @@ export class WatercolorEngine {
   }
 
   get canUndo() { return this.history.canUndo; }
+
+  /* --------------------------------------------------------- shared painting */
+
+  /** Painting together: no undo, and local strokes are reported through onStrokeFrame. Undo history starts afresh either way. */
+  get shared() { return this.sharedMode; }
+  set shared(v: boolean) {
+    if (v === this.sharedMode) return;
+    this.sharedMode = v;
+    this.remotes.clear();
+    this.history.dispose();
+    this.allocateHistory();
+    this.notifyHistory();
+  }
+
+  /** The paint where the sheet changed since the last call (with a margin), to send to the other painters. */
+  takeChanged(margin = 32): WholeDoc | null {
+    const c = this.changed;
+    this.changed = null;
+    if (!c) return null;
+    return this.captureWhole({ x0: Math.max(0, c.x0 - margin), y0: Math.max(0, c.y0 - margin), x1: Math.min(this.dw, c.x1 + margin), y1: Math.min(this.dh, c.y1 + margin) });
+  }
+
+  /** Put another painter's paint (from takeChanged) over that part of the sheet. Only while nothing is moving. */
+  applyChanged(part: WholeDoc): boolean {
+    if (part.w !== this.dw || part.h !== this.dh || !part.rect || !this.idle) return false;
+    this.uploadWhole(part, true);
+    this.dirty = union(this.dirty, part.rect);
+    this.painted = union(this.painted, part.rect);
+    this.changed = null;
+    this.schedule();
+    return true;
+  }
+
+  /** Nothing moving: no strokes or fills on the paper, the sheet asleep. A shared painting can be swapped in now without a visible jump. */
+  get idle() {
+    return !this.stroke && this.remotes.size === 0 && this.fills.size === 0 && this.active === null && this.fixTimer <= 0;
+  }
+
+  /** Is another painter's stroke or fill still playing here? */
+  get remoteBusy() { return this.remotes.size > 0 || [...this.fills.keys()].some(k => k !== 'local'); }
+
+  /** Is anyone's stroke or fill in progress (ours or another painter's)? */
+  get busy() { return !!this.stroke || this.remotes.size > 0 || this.fills.size > 0; }
+
+  /** Looks up a brush by id for strokes arriving from another painter (set by the app). */
+  resolveBrush: (id: string) => Brush | undefined = () => undefined;
+
+  /** Queue frames of another painter's stroke `key`; a stroke not seen before starts here. */
+  remoteFrames(key: string, header: StrokeHeader, frames: StrokeFrame[]) {
+    let r = this.remotes.get(key);
+    if (!r) {
+      const brush = this.resolveBrush(header.brushId) ?? this.brush;
+      const pigment: Pigment = { coeffs: new Float32Array(header.pigment.slice(0, 7)), white: header.pigment[7] ?? 0 };
+      const now = performance.now();
+      const stroke: Stroke = {
+        brush, pigment, params: { ...DEFAULT_PARAMS, ...header.params }, scale: header.scale || 1, rng: seededRandom(header.seed),
+        pointerId: SCRIPT_POINTER - 1, pointerType: header.pointerType, tool: header.tool, queue: [], remote: true, header,
+        id: 0, started: false, ending: false, t0: now,
+        x: 0, y: 0, cx: 0, cy: 0, pr: 0, t: now, speed: 0, simPressure: 0.45, carry: 0, travelled: 0, moved: false,
+        dx: header.dx, dy: header.dy, angle: header.angle, azimuth: null,
+      };
+      r = { stroke, frames: [], since: now, playing: false, t0: now };
+      this.remotes.set(key, r);
+    }
+    r.frames.push(...frames);
+    this.schedule();
+  }
+
+  /** Play buffered remote frames: one per frame once a little is buffered, faster when falling behind. */
+  private playRemotes() {
+    const now = performance.now();
+    for (const [key, r] of this.remotes) {
+      if (!r.playing) {
+        const ended = r.frames.some(f => f.end);
+        if (!ended && now - r.since < PLAYOUT_DELAY && r.frames.length < PLAYOUT_BACKLOG) continue;
+        r.playing = true;
+      }
+      let n = Math.min(r.frames.length, 1 + Math.max(0, r.frames.length - PLAYOUT_BACKLOG));
+      while (n-- > 0) {
+        const f = r.frames.shift()!;
+        const s = r.stroke;
+        for (let i = 0; i + 5 < f.q.length; i += 6)
+          s.queue.push({ x: f.q[i], y: f.q[i + 1], p: f.q[i + 2], t: r.t0 + f.q[i + 3], tx: f.q[i + 4], ty: f.q[i + 5] });
+        if (f.end) s.ending = true;
+        this.processStroke(s, f.dt);
+        if (f.end) { this.remotes.delete(key); break; }
+      }
+    }
+  }
   get canRedo() { return this.history.canRedo; }
 
   /** Step through history in either direction. */
   private travel(dir: 'undo' | 'redo', notify = true) {
-    this.stroke = null;
-    this.dropFill();
-    this.queue = [];
+    this.dropStrokes();
     this.fixTimer = 0;
     const next = dir === 'undo' ? this.history.peekUndo() : this.history.peekRedo();
     const metaNow: StepMeta = this.currentMeta();
@@ -1163,11 +1326,7 @@ export class WatercolorEngine {
       if (e.pointerType === 'touch' && this.pencilSeen && this.fingerIsWater) tool = 'water';
       if (e.pointerType === 'pen' && e.buttons & 32) tool = 'lift';          // eraser end
       else if (e.pointerType === 'pen' && e.buttons & 2) tool = tool === 'water' ? 'brush' : 'water'; // barrel button
-      this.stroke = {
-        pointerId: e.pointerId, pointerType: e.pointerType, tool, started: false, ending: false,
-        x: 0, y: 0, cx: 0, cy: 0, pr: 0, t: e.timeStamp, speed: 0, simPressure: 0.45, carry: 0, travelled: 0, moved: false,
-        dx: this.lastDir[0], dy: this.lastDir[1], angle: this.lastAngle, azimuth: null,
-      };
+      this.stroke = this.localStroke(e.pointerId, e.pointerType, tool, e.timeStamp);
       if (tool !== this.tool) this.callbacks.onStrokeTool?.(tool);
       this.beginStep('stroke', STROKE_LABEL[tool]);
       this.pushSample(e);
@@ -1207,7 +1366,7 @@ export class WatercolorEngine {
     let p = -1;
     if (e.pointerType === 'pen') p = e.pressure > 0 ? Math.pow(e.pressure, 0.8) : 0.5;
     else if (e.pointerType === 'mouse' && performance.now() - this.force.t < 3000) p = this.force.value;
-    this.queue.push({ x, y, p, t: e.timeStamp, tx: e.tiltX || 0, ty: e.tiltY || 0 });
+    this.stroke!.queue.push({ x, y, p, t: e.timeStamp, tx: e.tiltX || 0, ty: e.tiltY || 0 });
   }
 
   private trackHover(e: PointerEvent) {
@@ -1221,9 +1380,9 @@ export class WatercolorEngine {
     if (!el) return;
     if (!this.hover.inside || this.hover.type === 'touch' || !this.interactive || this.nav) { el.style.opacity = '0'; return; }
     const tool = this.stroke?.tool ?? this.tool;
-    const r = this.radius(tool, this.stroke ? this.pressureOf(this.stroke, -1) : 0.4, 0);
+    const r = this.radius(tool, this.stroke ? this.pressureOf(this.stroke, -1) : 0.4, 0, this.stroke ?? this.style());
     const shaped = tool === 'brush' || tool === 'water';
-    const b = this.brush;
+    const b = this.stroke?.brush ?? this.brush;
     const d = Math.max(4, (2 * r * this.view.h) / this.dpr);
     const h = shaped ? Math.max(3, d * b.aspect) : d;
     // doc uv has y up, the screen has y down, so the angle flips
@@ -1238,37 +1397,40 @@ export class WatercolorEngine {
 
   /* -------------------------------------------------------------- strokes */
 
-  private sizeMult() { return Math.pow(3, (this.params.size - 0.5) * 2) * (this.scripting ? this.scriptScale : 1); }
+  /** The current brush, pigment and settings, for footprints drawn outside a stroke (the hover cursor). */
+  private style(): Style { return { brush: this.brush, pigment: this.pigment, params: this.params, scale: 1, rng: Math.random }; }
+
+  private sizeMult(st: Style) { return Math.pow(3, (st.params.size - 0.5) * 2) * st.scale; }
 
   /** Footprint radius in document heights. */
-  private radius(tool: Tool, pr: number, speed: number) {
-    const m = this.sizeMult();
+  private radius(tool: Tool, pr: number, speed: number, st: Style) {
+    const m = this.sizeMult(st);
     switch (tool) {
       case 'pen': return (0.0016 + 0.0042 * pr) * clamp(1.12 - speed * 0.3, 0.55, 1.12) * m;
-      case 'brush': return this.brushRadius(pr, speed);
-      case 'water': return this.brushRadius(pr, speed) * 1.3 * (1 + Math.min(speed, 2.5) * 0.12);
+      case 'brush': return this.brushRadius(pr, speed, st);
+      case 'water': return this.brushRadius(pr, speed, st) * 1.3 * (1 + Math.min(speed, 2.5) * 0.12);
       case 'lift': return (0.012 + 0.03 * pr) * m;
     }
   }
 
-  /** Half the long axis of the current brush's footprint, in document heights. */
-  private brushRadius(pr: number, speed: number) {
-    const b = this.brush;
+  /** Half the long axis of the brush's footprint, in document heights. */
+  private brushRadius(pr: number, speed: number, st: Style) {
+    const b = st.brush;
     const t = Math.pow(clamp(pr, 0, 1), b.pressureSize);
     // preset sizes describe the full footprint; 0.8 keeps a hard-pressed stroke on a desktop screen sane
-    return (b.size[0] + (b.size[1] - b.size[0]) * t) * clamp(1 - speed * b.speedThin, 0.4, 1) * this.sizeMult() * 0.8;
+    return (b.size[0] + (b.size[1] - b.size[0]) * t) * clamp(1 - speed * b.speedThin, 0.4, 1) * this.sizeMult(st) * 0.8;
   }
 
   /** Tip angle for the next dab, in the document frame. */
   private brushAngle(s: Stroke) {
-    const b = this.brush;
+    const b = s.brush;
     let a: number;
-    if (b.rotation === 'random') a = Math.random() * Math.PI * 2;
+    if (b.rotation === 'random') a = s.rng() * Math.PI * 2;
     else if (b.rotation === 'follow') a = Math.atan2(s.dy, s.dx) + b.angle * DEG;
     else a = s.azimuth ?? b.angle * DEG;
-    if (b.angleJitter) a += (Math.random() - 0.5) * 2 * b.angleJitter * DEG;
+    if (b.angleJitter) a += (s.rng() - 0.5) * 2 * b.angleJitter * DEG;
     s.angle = a;
-    if (b.rotation !== 'random') this.lastAngle = a;
+    if (b.rotation !== 'random' && !s.remote) this.lastAngle = a;
     return a;
   }
 
@@ -1276,10 +1438,25 @@ export class WatercolorEngine {
 
   private processInput(dt: number) {
     const s = this.stroke;
-    if (!s) return;
+    if (s) {
+      if (this.sharedMode && this.callbacks.onStrokeFrame) {
+        // report the frame before it is processed: the same samples and dt replay the same stroke
+        const q: number[] = [];
+        for (const v of s.queue) q.push(v.x, v.y, v.p, v.t - s.t0, v.tx, v.ty);
+        const frame: StrokeFrame = { dt, q };
+        if (s.ending) frame.end = true;
+        if (s.header.scale !== s.scale) s.header.scale = s.scale;
+        this.callbacks.onStrokeFrame(s.id, s.header, frame);
+      }
+      this.processStroke(s, dt);
+    }
+    this.playRemotes();
+  }
+
+  private processStroke(s: Stroke, dt: number) {
     s.moved = false;
     const aspect = this.dw / this.dh;
-    for (const q of this.queue) {
+    for (const q of s.queue) {
       // a tilted pen tells us which way it leans; a vertical one tells us nothing
       if (Math.hypot(q.tx, q.ty) > 12) s.azimuth = Math.atan2(-q.ty, q.tx);
       if (!s.started) {
@@ -1311,12 +1488,12 @@ export class WatercolorEngine {
       s.cx = nx; s.cy = ny;
       if (len > 0) s.moved = true;
     }
-    this.queue = [];
+    s.queue = [];
     // the curve trails half a sample behind; catch up once the pointer rests or lifts
     if (s.started && (!s.moved || s.ending) && (s.x !== s.cx || s.y !== s.cy)) this.trace(s, s.cx, s.cy, s.cx, s.cy, s.pr, 0, 0);
     // resting in place: pigment keeps soaking in, water keeps pooling
     if (!s.moved && s.started && !s.ending) this.stamp(s, s.x, s.y, this.pressureOf(s, -1), 0, 0, 0, dt);
-    if (s.ending) {
+    if (s.ending && !s.remote) {
       this.stroke = null;
       if (s.pointerId !== SCRIPT_POINTER) this.callbacks.onStrokeTool?.(null);
     }
@@ -1332,7 +1509,7 @@ export class WatercolorEngine {
     const x0 = s.x, y0 = s.y, pr0 = s.pr;
     const approx = Math.hypot((qx - x0) * aspect, qy - y0) + Math.hypot((ex - qx) * aspect, ey - qy);
     if (approx < 1e-7) return;
-    const fine = this.radius(s.tool, Math.max(pr0, pr), s.speed) * this.spacingFrac(s.tool);
+    const fine = this.radius(s.tool, Math.max(pr0, pr), s.speed, s) * this.spacingFrac(s);
     const n = clamp(Math.ceil(approx / Math.max(fine, 1e-5)), 1, 48);
     let px = x0, py = y0;
     for (let i = 1; i <= n; i++) {
@@ -1344,13 +1521,13 @@ export class WatercolorEngine {
       const p = pr0 + (pr - pr0) * u;
       if (len > 1e-5) {
         // direction smoothing scaled by distance, so a jittery stylus doesn't spin a flat brush
-        const kd = 1 - Math.exp(-len / (this.radius(s.tool, p, s.speed) * 1.5 + 1e-4));
+        const kd = 1 - Math.exp(-len / (this.radius(s.tool, p, s.speed, s) * 1.5 + 1e-4));
         s.dx += (dx / len - s.dx) * kd; s.dy += (dy / len - s.dy) * kd;
         const m = Math.hypot(s.dx, s.dy) || 1;
         s.dx /= m; s.dy /= m;
-        this.lastDir = [s.dx, s.dy];
+        if (!s.remote) this.lastDir = [s.dx, s.dy];
       }
-      const spacing = this.radius(s.tool, p, s.speed) * this.spacingFrac(s.tool);
+      const spacing = this.radius(s.tool, p, s.speed, s) * this.spacingFrac(s);
       let pos = 0;
       while (len - pos >= spacing - s.carry) {
         pos += spacing - s.carry;
@@ -1366,20 +1543,20 @@ export class WatercolorEngine {
   }
 
   /** Dab spacing as a fraction of the footprint radius. */
-  private spacingFrac(tool: Tool) {
-    const b = this.brush;
+  private spacingFrac(s: Stroke) {
+    const b = s.brush, tool = s.tool;
     // flat tips need tighter spacing: the footprint is thin across one axis
     return tool === 'brush' || tool === 'water' ? b.spacing * Math.sqrt(b.aspect) : 0.5;
   }
 
   /** One dab of the current tool. `moving` = 0 with `dt` set means a dwell. */
   private stamp(s: Stroke, x: number, y: number, pr: number, vx: number, vy: number, moving: number, dt = 0) {
-    const P = this.params;
-    const r = this.radius(s.tool, pr, s.speed);
+    const P = s.params;
+    const r = this.radius(s.tool, pr, s.speed, s);
     const dwell = moving ? 1 : dt * 8;
     switch (s.tool) {
       case 'brush': {
-        const b = this.brush;
+        const b = s.brush;
         // the brush empties as it travels; a dry brush skips the valleys of the paper
         const reservoir = 0.25 + 0.75 * Math.exp(-s.travelled / ((1.5 + 3 * P.water) * b.capacity));
         const dryness = clamp(b.grain + (1 - b.grain) * clamp((0.5 - reservoir) * 2.5, 0, 1) * 0.6, 0, 1);
@@ -1389,30 +1566,30 @@ export class WatercolorEngine {
         const norm = clamp(Math.sqrt(0.5 / b.tipMean), 0.7, 2.2);
         const amount = conc * Math.min(b.spacing, 1) / 1.8 * norm * dwell;
         const wet = (0.25 + 0.75 * P.water) * (0.7 + 0.3 * pr) * b.water * (0.4 + 0.6 * reservoir);
-        const c = this.pigment.coeffs;
+        const c = s.pigment.coeffs;
         const c0 = [c[0] * amount, c[1] * amount, c[2] * amount, c[3] * amount];
-        const c1 = [c[4] * amount, c[5] * amount, c[6] * amount, this.pigment.white * amount * 1.6];
+        const c1 = [c[4] * amount, c[5] * amount, c[6] * amount, s.pigment.white * amount * 1.6];
         this.eachDab(s, x, y, r, (dx, dy, dr, angle) => {
-          this.brushInk(dx, dy, dr, angle, c0, c1, dryness, grainThr);
+          this.brushInk(b, dx, dy, dr, angle, c0, c1, dryness, grainThr);
           // soft brushes wet a little beyond the tip; textured ones keep their edges
-          this.brushWet(dx, dy, dr * (1 + 0.12 * b.wetRound), angle, wet, b.wetRound, dryness, grainThr);
+          this.brushWet(b, dx, dy, dr * (1 + 0.12 * b.wetRound), angle, wet, b.wetRound, dryness, grainThr);
         });
         if (moving) this.splatVelocity(x, y, r * 1.2, vx, vy, (15 + P.flow * 95) * 0.25 * b.flow);
         break;
       }
       case 'water': {
-        const b = this.brush;
+        const b = s.brush;
         const reservoir = 0.25 + 0.75 * Math.exp(-s.travelled / ((3 + 4 * P.water) * b.capacity));
         const amp = (0.35 + 0.65 * P.water) * (0.5 + 0.5 * pr) * clamp(b.water, 0.6, 1.5) * (0.7 + 0.3 * reservoir);
         const dryness = b.grain * 0.7;
         const grainThr = 0.55 - 0.3 * pr;
         this.eachDab(s, x, y, r, (dx, dy, dr, angle) => {
-          this.brushWet(dx, dy, dr, angle, amp, Math.max(b.wetRound, 0.3), dryness, grainThr);
+          this.brushWet(b, dx, dy, dr, angle, amp, Math.max(b.wetRound, 0.3), dryness, grainThr);
         });
         this.brushNow = { x, y, r };
         if (moving) this.splatVelocity(x, y, r * 1.15, vx, vy, (15 + P.flow * 95) * b.flow);
         else {
-          const a = Math.random() * Math.PI * 2, m = (6 + 26 * P.flow) * pr;
+          const a = s.rng() * Math.PI * 2, m = (6 + 26 * P.flow) * pr;
           this.splatVelocityRaw(x, y, r * 0.9, Math.cos(a) * m, Math.sin(a) * m);
         }
         break;
@@ -1420,9 +1597,9 @@ export class WatercolorEngine {
       case 'pen': {
         const dens = (0.9 + 1.6 * pr) * clamp(1.25 - s.speed * 0.45, 0.6, 1.25) * (0.5 + P.load);
         const amount = dens * 0.5 / 1.8 * dwell;
-        const c = this.pigment.coeffs;
+        const c = s.pigment.coeffs;
         this.splatInk(x, y, r, [c[0] * amount, c[1] * amount, c[2] * amount, c[3] * amount],
-          [c[4] * amount, c[5] * amount, c[6] * amount, this.pigment.white * amount * 3], 2);
+          [c[4] * amount, c[5] * amount, c[6] * amount, s.pigment.white * amount * 3], 2);
         this.splatWet(x, y, r * 2.6, 0.13, 1);   // fresh ink is faintly wet, so it feathers a little
         break;
       }
@@ -1438,22 +1615,21 @@ export class WatercolorEngine {
 
   /** Run `fn` for every dab of a stamp: one for most brushes, a scattered burst for spatter. */
   private eachDab(s: Stroke, x: number, y: number, r: number, fn: (x: number, y: number, r: number, angle: number) => void) {
-    const b = this.brush;
+    const b = s.brush;
     const aspect = this.dw / this.dh;
     for (let i = 0; i < b.dabs; i++) {
       let dx = x, dy = y, dr = r;
       if (b.scatter > 0) {
-        const a = Math.random() * Math.PI * 2, m = Math.sqrt(Math.random()) * b.scatter * r;
+        const a = s.rng() * Math.PI * 2, m = Math.sqrt(s.rng()) * b.scatter * r;
         dx += (Math.cos(a) * m) / aspect; dy += Math.sin(a) * m;
       }
-      if (b.sizeJitter > 0) dr *= clamp(1 + (Math.random() * 2 - 1) * b.sizeJitter, 0.15, 2);
+      if (b.sizeJitter > 0) dr *= clamp(1 + (s.rng() * 2 - 1) * b.sizeJitter, 0.15, 2);
       fn(dx, dy, dr, this.brushAngle(s));
     }
   }
 
-  private drawStamp(t: Target, x: number, y: number, r: number, angle: number, c0: number[], c1: number[], round: number, grain: number, grainThr: number) {
+  private drawStamp(b: Brush, t: Target, x: number, y: number, r: number, angle: number, c0: number[], c1: number[], round: number, grain: number, grainThr: number) {
     const { gl, g } = this;
-    const b = this.brush;
     const p = this.programs.stamp;
     p.bind();
     gl.uniform1i(p.u.uTip, g.bindTex(0, this.tipTexture(b)));
@@ -1471,22 +1647,22 @@ export class WatercolorEngine {
     g.draw(t, this.stampRect(x, y, r, t.w, t.h, Math.sqrt(1 + b.aspect * b.aspect) * 1.02));
   }
 
-  private brushInk(x: number, y: number, r: number, angle: number, c0: number[], c1: number[], grain: number, grainThr: number) {
+  private brushInk(b: Brush, x: number, y: number, r: number, angle: number, c0: number[], c1: number[], grain: number, grainThr: number) {
     const { gl } = this;
     this.touch(this.stampRect(x, y, r, this.dw, this.dh, 1.5));
     gl.enable(gl.BLEND);
     gl.blendEquation(gl.FUNC_ADD);
     gl.blendFunc(gl.ONE, gl.ONE);
-    this.drawStamp(this.ink.read, x, y, r, angle, c0, c1, 0, grain, grainThr);
+    this.drawStamp(b, this.ink.read, x, y, r, angle, c0, c1, 0, grain, grainThr);
     gl.disable(gl.BLEND);
   }
 
-  private brushWet(x: number, y: number, r: number, angle: number, amount: number, round: number, grain: number, grainThr: number) {
+  private brushWet(b: Brush, x: number, y: number, r: number, angle: number, amount: number, round: number, grain: number, grainThr: number) {
     const { gl } = this;
     this.touch(this.stampRect(x, y, r, this.dw, this.dh, 1.5));
     gl.enable(gl.BLEND);
     gl.blendEquation(gl.MAX);
-    this.drawStamp(this.wet.read, x, y, r, angle, [amount, 0, 0, 0], [0, 0, 0, 0], round, grain, grainThr);
+    this.drawStamp(b, this.wet.read, x, y, r, angle, [amount, 0, 0, 0], [0, 0, 0, 0], round, grain, grainThr);
     gl.blendEquation(gl.FUNC_ADD);
     gl.disable(gl.BLEND);
     this.wetPeak = Math.max(this.wetPeak * this.wetDecay(), amount);
@@ -1509,11 +1685,12 @@ export class WatercolorEngine {
   private touch(rect: Rect, wake = true, save = true) {
     if (rect.x1 <= rect.x0 || rect.y1 <= rect.y0) return;
     const next = union(this.active, rect);
-    if (save) {
+    if (save && !this.sharedMode) {
       const m = PROTECT_MARGIN;
       this.history.protect(0, { x0: Math.max(0, rect.x0 - m), y0: Math.max(0, rect.y0 - m), x1: Math.min(this.dw, rect.x1 + m), y1: Math.min(this.dh, rect.y1 + m) }, this.snapshotLayers());
     }
     this.active = next;
+    if (this.sharedMode) this.changed = union(this.changed, rect);
     this.painted = union(this.painted, rect);
     this.everPainted = union(this.everPainted, rect);
     this.dirty = union(this.dirty, rect);
@@ -1611,6 +1788,7 @@ export class WatercolorEngine {
 
   private beginStep(kind: StepKind, label: string) {
     this.dropFill();   // a new action ends a running fill; its remaining bands never land in this step
+    if (this.sharedMode) return;
     this.history.begin({ kind, label }, this.currentMeta());
     this.notifyHistory();
   }
@@ -1852,7 +2030,7 @@ export class WatercolorEngine {
     this.processInput(dt);
 
     const awake = this.active !== null &&
-      (this.stroke !== null || this.fixTimer > 0 || now < this.minAwakeUntil || now < this.wetUntil());
+      (this.stroke !== null || this.remotes.size > 0 || this.fixTimer > 0 || now < this.minAwakeUntil || now < this.wetUntil());
     if (awake) {
       // Grow the simulated region as fast as the wet front can move: slow diffusive
       // creep plus a share of the (decaying) flow speed
@@ -1872,6 +2050,6 @@ export class WatercolorEngine {
     // a stroke that ran the undo memory dry dropped old steps: the list should say so
     if (this.history.evictions !== this.seenEvictions) this.notifyHistory();
     if (!awake && this.active) this.sleep();
-    if (awake || this.stroke) this.schedule();
+    if (awake || this.stroke || this.remotes.size) this.schedule();
   };
 }

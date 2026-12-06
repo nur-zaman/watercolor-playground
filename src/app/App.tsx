@@ -8,6 +8,7 @@ import { Palette } from '../components/Palette';
 import { Paper } from '../components/Paper';
 import { PaperPanel } from '../components/PaperPanel';
 import { SettingsPanel } from '../components/SettingsPanel';
+import { NameDialog, Presence, RoomPill, TogetherPanel } from '../components/Together';
 import { Toolbar } from '../components/Toolbar';
 import { ZoomControl } from '../components/ZoomControl';
 import { ExportPanel } from '../export/ExportPanel';
@@ -36,6 +37,7 @@ function Chrome() {
     <PaperPanel />
     <HistoryPanel />
     <ExportPanel />
+    <TogetherPanel />
     <Palette />
     <ZoomControl />
     {[...app.panelTools.values()].map(({ def, tool }) => <def.Panel key={def.id} tool={tool} />)}
@@ -44,6 +46,9 @@ function Chrome() {
     <DropChoice />
     <FillChoice />
     <HandOverlay />
+    <Presence />
+    <RoomPill />
+    <NameDialog />
   </>;
 }
 
@@ -66,7 +71,7 @@ export function App() {
 
   return (
     <AppContext.Provider value={app}>
-      <div class="app" onDragOver={onDragOver} onDrop={onDrop}>
+      <div class={`app${app?.collab.spectating.value ? ' spectating' : ''}${app?.collab.active.value ? ' shared' : ''}`} onDragOver={onDragOver} onDrop={onDrop}>
         <Paper app={app} onReady={setApp} onError={e => setError(e instanceof Error ? e.message : String(e))} />
         {app && <Chrome />}
         <Toast />

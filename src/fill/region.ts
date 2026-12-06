@@ -101,7 +101,7 @@ function chamfer(mask: Uint8Array, w: number, h: number, sources: Int32Array, ca
  * Distance from the seed through the region, and distance to the region's edge
  * (capped at `edgeCap` px; the paper's border does not count as an edge).
  */
-export function distanceField(mask: Uint8Array, w: number, h: number, sx: number, sy: number, edgeCap = 64, wobble = 8): FillRegion {
+export function distanceField(mask: Uint8Array, w: number, h: number, sx: number, sy: number, edgeCap = 64, wobble = 8, rand: () => number = Math.random): FillRegion {
   const seed = sy * w + sx;
   if (!mask[seed]) throw new Error('seed is outside the region');
   const fromSeed = chamfer(mask, w, h, Int32Array.of(seed), Number.MAX_SAFE_INTEGER / AX);
@@ -123,7 +123,7 @@ export function distanceField(mask: Uint8Array, w: number, h: number, sx: number
   const fromEdge = chamfer(mask, w, h, Int32Array.from(edges), edgeCap);
 
   // a little low-frequency wobble so the front is organic rather than geometric
-  const noise = valueNoise(w, h, 48, 2);
+  const noise = valueNoise(w, h, 48, 2, rand);
   const field = new Float32Array(w * h * 2);
   let maxDist = 0;
   for (let i = 0, n = w * h; i < n; i++) {
@@ -139,13 +139,13 @@ export function distanceField(mask: Uint8Array, w: number, h: number, sx: number
 }
 
 /** Smooth random values in 0..1 with features about `cell` px across (`octaves` of bilinear value noise). */
-function valueNoise(w: number, h: number, cell: number, octaves: number): Float32Array {
+function valueNoise(w: number, h: number, cell: number, octaves: number, rand: () => number): Float32Array {
   const out = new Float32Array(w * h);
   let amp = 0.5, total = 0;
   for (let o = 0; o < octaves; o++, cell /= 2, amp /= 2) {
     const gw = Math.ceil(w / cell) + 2, gh = Math.ceil(h / cell) + 2;
     const grid = new Float32Array(gw * gh);
-    for (let i = 0; i < grid.length; i++) grid[i] = Math.random();
+    for (let i = 0; i < grid.length; i++) grid[i] = rand();
     for (let y = 0; y < h; y++) {
       const fy = y / cell, gy = Math.floor(fy), ty = smooth(fy - gy);
       for (let x = 0; x < w; x++) {

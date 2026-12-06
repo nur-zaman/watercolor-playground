@@ -2,6 +2,8 @@
 
 A watercolour painting app that runs in your browser. Paint flows only where the paper is wet, colours mix the way real pigments do, and washes dry with soft blooms and dark tide lines.
 
+> This fork of [msurguy/watercolor-playground](https://github.com/msurguy/watercolor-playground) adds **painting together**: send a friend a link and paint on the same sheet at the same time. It also has a phone layout built for thumbs.
+
 **[Open the app →](https://msurguy.github.io/watercolor-playground/)** Nothing to install. Works with a mouse, a touchscreen or a stylus such as an Apple Pencil.
 
 ![A landscape painted in the app: a blue sky, a pink and violet horizon, green and yellow fields and small trees](docs/screenshots/landscape.webp)
@@ -29,6 +31,14 @@ You can also turn any PNG or JPG into a brush: choose **Import texture…** in t
 - **Fill (K).** Tap an area and a wash spreads out from that spot to fill it, pooling and drying like a hand-painted wash.
 
 ![Hand-lettered "Hello, watercolour" above a pink rectangle, a blue ellipse and a yellow star, each outlined in ink and filled with a wash, with the Text panel open](docs/screenshots/text-shapes-fill.webp)
+
+### Paint together
+
+Press **Together → Start a room** and send the link. Whoever opens it paints on the same sheet with you, live. You see their cursor, name, brush and pigment. Two people paint at a time. Anyone else who opens the link watches, and takes over a brush if one of the painters leaves.
+
+- Every room uses a 1600 × 1200 Cold Press sheet. When you start a room, your current painting moves onto it.
+- Rooms have no undo, just like real paint, and no Clear. Dry still works. Brush, Water, Pen, Lift, Text, Shapes and Fill all sync. The Flow, Bleed, Edges, Grain and Dry speed sliders are shared, because they control how the one sheet behaves.
+- Nothing is stored on a server. When everyone leaves, the room is gone, so save a PNG or `.wcp` first.
 
 ### And more
 
@@ -77,11 +87,19 @@ You need [Node.js](https://nodejs.org/) 20 or newer.
 git clone https://github.com/msurguy/watercolor-playground.git
 cd watercolor-playground
 npm install
-npm run dev      # opens at http://localhost:5173
-npm run build    # builds a static site into dist/
+npm run dev        # opens at http://localhost:5173
+npm run dev:relay  # in a second terminal: the room relay on :8787, for painting together
+npm run build      # builds the app into dist/
+npm run deploy     # builds and deploys the app and relay to Cloudflare
 ```
 
-Every push to `main` deploys to GitHub Pages through [.github/workflows/deploy.yml](.github/workflows/deploy.yml).
+`npm run dev` forwards `/api` to the relay, so rooms work on your local network: open the dev URL on your phone. The deploy is one Cloudflare Worker (in [worker/](worker/), set up by [wrangler.jsonc](wrangler.jsonc)). It serves `dist/` and runs one Durable Object per room. Both fit in Cloudflare's free plan. Every push to `main` deploys through [.github/workflows/deploy.yml](.github/workflows/deploy.yml), once the `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` repository secrets are set.
+
+### How painting together works
+
+Each device runs its own simulation, so no pixels are streamed. What travels is input. Strokes are sent frame by frame: the pointer samples, the frame time and the seed of the brush's random jitter. The other device replays them through the same pipeline, so a stroke lands with the same shape, spacing and scatter. Fills send their area as a compressed mask. Dry and the shared sliders are single messages.
+
+The two simulations still drift apart slightly over time, because GPUs round floats differently and frames run at different times. So once the paper has settled after painting, the host sends the part of the sheet that changed, and the others swap it in. Anyone who joins first gets the host's whole sheet, then every stroke painted after it. The host is the painter who has been in the room longest. The code is in [src/collab/](src/collab/).
 
 ## How it works
 

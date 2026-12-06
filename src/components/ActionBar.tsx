@@ -3,15 +3,15 @@ import type { PopoverId } from '../app/store';
 import { Icon } from '../ui/Icon';
 import { Panel } from '../ui/Panel';
 
-function Action({ icon, label, title, onClick, disabled, danger, popover }: {
-  icon: string; label: string; title: string; onClick(): void; disabled?: boolean; danger?: boolean; popover?: PopoverId;
+function Action({ icon, label, title, onClick, disabled, danger, popover, badge, cls }: {
+  icon: string; label: string; title: string; onClick(): void; disabled?: boolean; danger?: boolean; popover?: PopoverId; badge?: string; cls?: string;
 }) {
   const app = useApp();
   const on = popover !== undefined && app.popover.value === popover;
   return (
-    <button class={`${on ? 'on' : ''}${danger ? ' danger' : ''}`} title={title} disabled={disabled} onClick={onClick}
+    <button class={`${on ? 'on' : ''}${danger ? ' danger' : ''}${cls ? ` ${cls}` : ''}`} title={title} disabled={disabled} onClick={onClick}
       aria-expanded={popover !== undefined ? on : undefined}>
-      <Icon name={icon} /><span>{label}</span>
+      <Icon name={icon} /><span>{label}</span>{badge && <b class="badge">{badge}</b>}
     </button>
   );
 }
@@ -19,17 +19,24 @@ function Action({ icon, label, title, onClick, disabled, danger, popover }: {
 export function ActionBar() {
   const app = useApp();
   const sure = app.confirmClear.value;
+  const c = app.collab, shared = c.active.value, watching = c.spectating.value;
+  const others = c.peers.value.length;
   return (
     <Panel class="actions">
-      <Action icon="undo" label="Undo" title="Undo (⌘Z)" disabled={!app.canUndo.value} onClick={() => app.undo()} />
-      <Action icon="redo" label="Redo" title="Redo (⇧⌘Z)" disabled={!app.canRedo.value} onClick={() => app.redo()} />
-      <Action icon="history" label="History" title="History: every step, click one to go back or forward to it" popover="history" onClick={() => app.togglePopover('history')} />
-      <Action icon="dry" label="Dry" title="Dry and fix the painting into the paper (D)" onClick={() => app.dry()} />
-      <Action icon="clear" label={sure ? 'Sure?' : 'Clear'} title="Clear the paper" danger={sure} onClick={() => app.clear()} />
+      <Action icon="together" label="Together" cls={shared ? `live ${c.status.value}` : undefined} badge={shared ? String(others + 1) : undefined}
+        title={shared ? 'Painting together: the room, its link and who is here' : 'Paint together: share a link with a friend'}
+        popover="together" onClick={() => app.togglePopover('together')} />
+      {!shared && <>
+        <Action icon="undo" label="Undo" title="Undo (⌘Z)" disabled={!app.canUndo.value} onClick={() => app.undo()} />
+        <Action icon="redo" label="Redo" title="Redo (⇧⌘Z)" disabled={!app.canRedo.value} onClick={() => app.redo()} />
+        <Action icon="history" label="History" title="History: every step, click one to go back or forward to it" popover="history" onClick={() => app.togglePopover('history')} />
+      </>}
+      {!watching && <Action icon="dry" label="Dry" title="Dry and fix the painting into the paper (D)" onClick={() => app.dry()} />}
+      {!shared && <Action icon="clear" label={sure ? 'Sure?' : 'Clear'} title="Clear the paper" danger={sure} onClick={() => app.clear()} />}
       <Action icon="image" label="Ref" title="Reference image under the paint (R to show / hide)" popover="reference" onClick={() => app.togglePopover('reference')} />
       <Action icon="paper" label="Paper" title="Paper texture: swap the sheet at any time" popover="paper" onClick={() => app.togglePopover('paper')} />
       <Action icon="save" label="Save" title="Save image (S saves with the last settings)" popover="save" onClick={() => app.togglePopover('save')} />
-      <Action icon="sliders" label="Settings" title="Brush & water settings" popover="settings" onClick={() => app.togglePopover('settings')} />
+      {!watching && <Action icon="sliders" label="Settings" title="Brush & water settings" popover="settings" onClick={() => app.togglePopover('settings')} />}
     </Panel>
   );
 }

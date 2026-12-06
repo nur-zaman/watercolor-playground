@@ -1,5 +1,5 @@
 import { computed, signal, type ReadonlySignal } from '@preact/signals';
-import type { WatercolorEngine } from '../engine/Engine';
+import { seededRandom, type WatercolorEngine } from '../engine/Engine';
 import type { PanelTool, PaperGesture } from '../app/tools';
 import { persisted } from '../app/persisted';
 import { showToast } from '../app/toast';
@@ -24,8 +24,11 @@ const KEY = 'watercolor.fill';
 const DEFAULTS: FillSettings = { mode: 'paint', tolerance: 0.25, water: 0.6, strength: 1, speed: 0.5, soft: 0.3 };
 
 /** Slider 0..1 -> px/s of front travel (about 120 .. 3000). */
-const fillSpeed = (v: number) => 120 * Math.pow(25, v);
-const EDGE_CAP = 48;
+export const fillSpeed = (v: number) => 120 * Math.pow(25, v);
+export const EDGE_CAP = 48;
+
+/** A fill as another painter needs it to replay: the area (as a mask), where it starts and how it spreads. */
+export interface SharedFill { mask: Uint8Array; px: number; py: number; seed: number; settings: FillSettings }
 
 interface Run { raf: number; from: number; maxDist: number; last: number }
 
@@ -46,6 +49,8 @@ export class FillStore implements PanelTool {
   });
 
   private press: { id: number; x: number; y: number } | null = null;
+  /** Painting together: called with every fill this tool starts. */
+  onShare: ((f: SharedFill) => void) | null = null;
   private run: Run | null = null;
 
   constructor(private engine: WatercolorEngine) {}
@@ -69,9 +74,11 @@ export class FillStore implements PanelTool {
       const tol = Math.round(s.tolerance * s.tolerance * 255);   // 0.25 -> 16 of 255 per channel
       const mask = pickRegion({ width: dw, height: dh, data: new Uint8ClampedArray(flat.buffer) }, px, py, tol);
       if (!mask) { showToast('Nothing to fill here'); return; }
-      const region = distanceField(mask, dw, dh, px, py, EDGE_CAP);
+      const seed = (Math.random() * 2 ** 32) >>> 0;
+      const region = distanceField(mask, dw, dh, px, py, EDGE_CAP, undefined, seededRandom(seed));
       if (region.count < 4) { showToast('That area is too small to fill'); return; }
       if (!engine.fillBegin(region.field, region.bbox, s.mode === 'water' ? 'Water fill' : 'Fill')) { showToast('Wait for the stroke to finish'); return; }
+      this.onShare?.({ mask, px, py, seed, settings: { ...s } });
       this.run = { raf: 0, from: -0.5, maxDist: region.maxDist + engine.fillMargin, last: performance.now() };
       this.run.raf = requestAnimationFrame(this.frame);
       this.progress.value = 0;

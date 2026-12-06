@@ -35,12 +35,12 @@ export function BrushLibrary() {
     <Panel class="library" open={open} role="dialog" label="Brushes">
       <PanelHead title="Brushes" sub="Shape follows the stroke, pen tilt or a set angle. Dry brushes skip the paper tooth." onClose={() => app.toggleLibrary(false)} />
       <div class="brushes" role="listbox" aria-label="Brush library">
-        {app.allBrushes.value.map(b => (
+        {(app.collab.active.value ? app.builtIn : app.allBrushes.value).map(b => (
           <BrushCard key={b.id} brush={b} hex={hex} selected={b.id === selected} visible={open}
             onPick={() => app.chooseBrush(b)} onRemove={() => app.removeBrush(b.id)} />
         ))}
       </div>
-      <div class="library-foot">
+      <div class="library-foot" hidden={app.collab.active.value}>
         <button class="import" title="Use an image as a brush tip: dark marks on white, or white on transparent" onClick={() => file.current?.click()}>
           <Icon name="plus" size={16} /><span>Import texture…</span>
         </button>

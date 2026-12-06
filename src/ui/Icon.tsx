@@ -23,6 +23,9 @@ const PATHS: Record<string, string> = {
   history: 'M12 3.5a8.5 8.5 0 1 0 8.5 8.5 M3.5 12A8.5 8.5 0 0 1 12 3.5 M12 7.5V12l3 2 M3.5 7.5V12H8',
   resize: 'M4 4h7v7H4Z M11 11l9 9 M20 13v7h-7 M4 15v5h5',
   folder: 'M3.5 6.5h6l2 2.5h9v10h-17Z',
+  together: 'M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z M2.5 20c.6-3.4 3.2-5.5 6.5-5.5s5.9 2.1 6.5 5.5 M16 4.3a3.5 3.5 0 0 1 0 6.4 M18 14.8c1.9.8 3.1 2.6 3.5 5.2',
+  share: 'M12 15V3.5 M7.5 8 12 3.5 16.5 8 M5 12v8h14v-8',
+  leave: 'M14 4h5v16h-5 M10 8l-4 4 4 4 M6 12h10',
 };
 
 /** A stroke icon from the table above, or any 24×24 path via `d`. */
