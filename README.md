@@ -4,7 +4,7 @@ A watercolour painting app that runs in your browser. Paint flows only where the
 
 > This fork of [msurguy/watercolor-playground](https://github.com/msurguy/watercolor-playground) adds **painting together**: send a friend a link and paint on the same sheet at the same time. It also has a phone layout built for thumbs.
 
-**[Open the app →](https://watercolor-playground.mail-nuruzzaman.workers.dev/)** Nothing to install. Works with a mouse, a touchscreen or a stylus such as an Apple Pencil.
+**[Open the app →](https://paint.nurz.workers.dev/)** Nothing to install. Works with a mouse, a touchscreen or a stylus such as an Apple Pencil.
 
 ![A landscape painted in the app: a blue sky, a pink and violet horizon, green and yellow fields and small trees](docs/screenshots/landscape.webp)
 
