@@ -1337,7 +1337,7 @@ export class WatercolorEngine {
     on(c, 'pointermove', e => {
       if (e.pointerType === 'pen') this.pencilSeen = true;
       this.trackHover(e);
-      if (!this.stroke || e.pointerId !== this.stroke.pointerId) return;
+      if (!this.stroke || e.pointerId !== this.stroke.pointerId || this.stroke.ending) return;   // lifted, not yet processed
       const events = e.getCoalescedEvents?.() ?? [];
       for (const s of events.length ? events : [e]) this.pushSample(s);
       this.schedule();
